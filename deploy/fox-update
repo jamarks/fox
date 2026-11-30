@@ -9,18 +9,113 @@ set -euo pipefail
 
 install_metadata() ( # $1=build, $2=original directory identity, $3=release, $4=root-owned staging file
   local build="$1" identity="$2" release="$3" metadata="$4" stage
-  # A build can keep running code after npm exits. Move only the directory we created into the root-owned releases tree.
   [ -d "$build" ] && [ ! -L "$build" ] && [ "$(stat -c '%d:%i' -- "$build")" = "$identity" ] || fail "unsafe build directory"
   # A cross-filesystem mv copies the tree instead of moving its verified directory.
   [ "$(stat -c '%d' -- "$build")" = "$(stat -c '%d' -- "$(dirname -- "$release")")" ] || fail "build and releases must share a filesystem"
   [ ! -e "$release" ] && [ ! -L "$release" ] || fail "release already exists"
-  # A failed install must not leave a release that the next update would trust as already built.
+  # The original tree is only quarantined here; no build-owned inode is ever published.
   stage=$(mktemp -d "$(dirname -- "$release")/.install.XXXXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
-  mv -T -- "$build" "$stage/tree"
-  [ -d "$stage/tree" ] && [ ! -L "$stage/tree" ] && [ "$(stat -c '%d:%i' -- "$stage/tree")" = "$identity" ] || fail "unsafe moved build directory"
-  chown -R root:root "$stage/tree"
-  chmod -R u+rwX,go+rX,go-w "$stage/tree"
+  mv -T -- "$build" "$stage/original"
+  [ -d "$stage/original" ] && [ ! -L "$stage/original" ] && [ "$(stat -c '%d:%i' -- "$stage/original")" = "$identity" ] || fail "unsafe moved build directory"
+  # Root creates every destination inode; descriptor-relative, no-follow reads protect the private copy.
+  python3 - "$stage/original" "$stage/tree" <<'PY' || fail "unsafe or changed build tree"
+import hashlib
+import os
+import stat
+import sys
+
+source, target = sys.argv[1:]
+NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
+
+def entries(folder):
+    return sorted(os.listdir(folder))
+
+def digest(folder, path=''):
+    result = {}
+    for name in entries(folder):
+        key = os.path.join(path, name)
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=folder)
+            try:
+                result[key] = ('dir',)
+                result.update(digest(child, key))
+            finally:
+                os.close(child)
+        elif stat.S_ISLNK(info.st_mode):
+            result[key] = ('link', os.readlink(name, dir_fd=folder))
+        elif stat.S_ISREG(info.st_mode):
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=folder)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('changed file type: ' + key)
+                h = hashlib.sha256()
+                while data := os.read(fd, 1024 * 1024):
+                    h.update(data)
+                result[key] = ('file', bool(info.st_mode & 0o111), h.digest())
+            finally:
+                os.close(fd)
+        else:
+            raise ValueError('unsupported build file: ' + key)
+    return result
+
+def copy_tree(src, dst):
+    for name in entries(src):
+        info = os.stat(name, dir_fd=src, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=src)
+            try:
+                os.mkdir(name, 0o755, dir_fd=dst)
+                out = os.open(name, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=dst)
+                try:
+                    copy_tree(child, out)
+                    os.fchmod(out, 0o755)
+                finally:
+                    os.close(out)
+            finally:
+                os.close(child)
+        elif stat.S_ISLNK(info.st_mode):
+            os.symlink(os.readlink(name, dir_fd=src), name, dir_fd=dst)
+        elif stat.S_ISREG(info.st_mode):
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=src)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('changed file type: ' + name)
+                out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=dst)
+                try:
+                    while data := os.read(fd, 1024 * 1024):
+                        view = memoryview(data)
+                        while view:
+                            view = view[os.write(out, view):]
+                    os.fchmod(out, 0o755 if info.st_mode & 0o111 else 0o644)
+                finally:
+                    os.close(out)
+            finally:
+                os.close(fd)
+        else:
+            raise ValueError('unsupported build file: ' + name)
+
+src = os.open(source, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
+try:
+    expected = digest(src)  # Captured after the build and tests have finished.
+    # A copied link must not keep pointing into a build-owned or unrelated tree.
+    for key, entry in expected.items():
+        if entry[0] == 'link' and key != 'VERSION.json':
+            if os.path.isabs(entry[1]) or os.path.commonpath((source, os.path.realpath(os.path.join(source, key)))) != source:
+                raise ValueError('link leaves the release tree: ' + key)
+    os.mkdir(target, 0o755)
+    dst = os.open(target, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
+    try:
+        copy_tree(src, dst)
+        os.fchmod(dst, 0o755)
+        if digest(dst) != expected:
+            raise ValueError('copied tree does not match the tested tree')
+    finally:
+        os.close(dst)
+finally:
+    os.close(src)
+PY
   # Both paths now live on the release filesystem; mv replaces a symlink instead of opening its target.
   mv -fT -- "$metadata" "$stage/tree/VERSION.json"
   mv -T -- "$stage/tree" "$release"
@@ -119,7 +214,10 @@ else
   rm -rf "$BUILD"; install -d -o foxbuild -g foxbuild -m 755 "$BUILD"
   BUILD_ID=$(stat -c '%d:%i' -- "$BUILD")
   git -C "$MIRROR" archive "$NEW" | runuser -u foxbuild -- tar -x -C "$BUILD"
-  if ! runuser -u foxbuild -- bash -c "cd '$BUILD' && npm ci --no-audit --no-fund --loglevel=error && npm test" >"$STATE/build-${NEW:0:12}.log" 2>&1; then
+  # A transient service kills every build cgroup process when the test command exits, including its children.
+  if ! systemd-run --wait --collect --pipe --unit="fox-build-${NEW:0:12}" \
+      --uid=foxbuild --gid=foxbuild --working-directory="$BUILD" --property=KillMode=control-group \
+      /bin/bash -c 'npm ci --no-audit --no-fund --loglevel=error && npm test' >"$STATE/build-${NEW:0:12}.log" 2>&1; then
     log "ERROR: npm ci or npm test failed on ${NEW:0:12}; not deploying (log: $STATE/build-${NEW:0:12}.log)"
     echo "$NEW" >> "$BAD"; rm -rf "$BUILD"; exit 1
   fi
