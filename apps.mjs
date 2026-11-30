@@ -54,8 +54,8 @@ export function createAppRegistry({ stateDir, denyPorts = [], home = homedir() }
       } else if (spec.cmd !== undefined) {
         const cmd = String(spec.cmd).trim();
         if (!cmd || cmd.length > 2000 || /[\r\n\0]/.test(cmd)) throw fail('Give the command on one line.');
-        const { path, rootIdentity } = await checkDir(spec.cwd ?? home, home);
-        entry = { cmd, cwd: path, rootIdentity, port: checkPort(spec.port) };
+        const { path } = await checkDir(spec.cwd ?? home, home);
+        entry = { cmd, cwd: path, port: checkPort(spec.port) };
       } else entry = { port: checkPort(spec.port) };
       const apps = await read();
       apps[name] = { ...entry, createdAt: apps[name]?.createdAt ?? Date.now() };
@@ -100,7 +100,7 @@ async function checkDir(value, home) {
     return { path: actual, rootIdentity: { dev: String(st.dev), ino: String(st.ino) } };
   } finally { await handle.close(); }
 }
-async function openAppRoot(path, identity, home) {
+export async function openAppRoot(path, identity, home) {
   if (!identity || typeof identity.dev !== 'string' || typeof identity.ino !== 'string') return null;
   let handle;
   try {
@@ -254,7 +254,7 @@ export function createAppRouter({ registry, domain, denyPorts = [], log = consol
 // reboot too), restarts what changed, and stops what is paused or removed. `tmux` is fox's tmux helper.
 export const APP_SESSION = 'app-';
 const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-export const appSpecHash = (a) => createHash('sha256').update(JSON.stringify([a.cmd, a.cwd, a.rootIdentity, a.port])).digest('hex').slice(0, 16);
+export const appSpecHash = (a) => createHash('sha256').update(JSON.stringify([a.cmd, a.cwd, a.port])).digest('hex').slice(0, 16);
 export function appLoop(app, logFile) {
   return [
     `cd ${quote(app.cwd)} || exit 1`,
@@ -270,14 +270,7 @@ export function appLoop(app, logFile) {
 export async function reconcileApps({ registry, tmux, logDir }) {
   const apps = await registry.list();
   const live = new Set((await tmux('list-sessions', '-F', '#{session_name}')).split('\n').filter((n) => n.startsWith(APP_SESSION)));
-  const wanted = new Map();
-  for (const app of apps) {
-    if (!app.cmd || app.paused) continue;
-    const root = await openAppRoot(app.cwd, app.rootIdentity, registry.home);
-    if (!root) continue;
-    await root.close();
-    wanted.set(APP_SESSION + app.name, app);
-  }
+  const wanted = new Map(apps.filter((a) => a.cmd && !a.paused).map((a) => [APP_SESSION + a.name, a]));
   for (const name of live) {
     const app = wanted.get(name);
     const spec = app ? (await tmux('show-options', '-t', name, '-qv', '@fox_app_spec')).trim() : null;
@@ -291,10 +284,7 @@ export async function reconcileApps({ registry, tmux, logDir }) {
     if (((await stat(log).catch(() => null))?.size ?? 0) > 1024 * 1024) await writeFile(log, '', { mode: 0o600 });
     const script = join(logDir, `${app.name}.sh`);
     await writeFile(script, appLoop(app, log) + '\n', { mode: 0o700 });
-    const root = await openAppRoot(app.cwd, app.rootIdentity, registry.home);
-    if (!root) continue;
-    try { await tmux('new-session', '-d', '-s', session, '-c', app.cwd, `bash ${quote(script)}`); }
-    finally { await root.close(); }
+    await tmux('new-session', '-d', '-s', session, '-c', app.cwd, `bash ${quote(script)}`);
     await tmux('set-option', '-t', session, '@fox_app_spec', appSpecHash(app));
     await tmux('set-option', '-t', session, 'status', 'off');
   }
