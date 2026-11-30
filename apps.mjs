@@ -48,11 +48,14 @@ export function createAppRegistry({ stateDir, denyPorts = [], home = homedir() }
         return port;
       };
       let entry;
-      if (spec.dir !== undefined) entry = { dir: await checkDir(spec.dir, home) };
-      else if (spec.cmd !== undefined) {
+      if (spec.dir !== undefined) {
+        const { path, rootIdentity } = await checkDir(spec.dir, home);
+        entry = { dir: path, rootIdentity };
+      } else if (spec.cmd !== undefined) {
         const cmd = String(spec.cmd).trim();
         if (!cmd || cmd.length > 2000 || /[\r\n\0]/.test(cmd)) throw fail('Give the command on one line.');
-        entry = { cmd, cwd: await checkDir(spec.cwd ?? home, home), port: checkPort(spec.port) };
+        const { path, rootIdentity } = await checkDir(spec.cwd ?? home, home);
+        entry = { cmd, cwd: path, rootIdentity, port: checkPort(spec.port) };
       } else entry = { port: checkPort(spec.port) };
       const apps = await read();
       apps[name] = { ...entry, createdAt: apps[name]?.createdAt ?? Date.now() };
@@ -86,10 +89,30 @@ async function checkDir(value, home) {
   if (!allowedAppDir(dir, resolve(home))) throw fail('The folder must be inside your home, and not a hidden one.');
   const st = await stat(dir).catch(() => null);
   if (!st?.isDirectory()) throw fail(`${value} is not a folder.`);
-  // Compare resolved paths so a linked directory cannot bypass the home/hidden check or be retargeted later.
+  // Store the identity of the opened directory, not just its name; old entries without it must be republished.
   const actual = await realpath(dir);
   if (!allowedAppDir(actual, root)) throw fail('The folder must be inside your home, and not a hidden one.');
-  return actual;
+  const handle = await open(actual, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const opened = await realpath(`/proc/self/fd/${handle.fd}`);
+    if (!allowedAppDir(opened, root)) throw fail('The folder must be inside your home, and not a hidden one.');
+    const st = await handle.stat({ bigint: true });
+    return { path: actual, rootIdentity: { dev: String(st.dev), ino: String(st.ino) } };
+  } finally { await handle.close(); }
+}
+async function openAppRoot(path, identity, home) {
+  if (!identity || typeof identity.dev !== 'string' || typeof identity.ino !== 'string') return null;
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = await handle.stat({ bigint: true });
+    if (String(st.dev) !== identity.dev || String(st.ino) !== identity.ino ||
+        !allowedAppDir(await realpath(`/proc/self/fd/${handle.fd}`), await realpath(home))) return null;
+    const pinned = handle;
+    handle = null;
+    return pinned;
+  } catch { return null; }
+  finally { await handle?.close(); }
 }
 export const appKind = (a) => (a.dir ? 'dir' : a.cmd ? 'cmd' : 'port');
 
@@ -102,18 +125,18 @@ export const STATIC_TYPES = {
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.pdf': 'application/pdf', '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json',
 };
-export async function staticFile(dir, urlPath, home = homedir()) {
+export async function staticFile(dir, urlPath, home = homedir(), rootIdentity) {
   let rel;
   try { rel = decodeURIComponent(String(urlPath).split('?')[0]); } catch { return null; }
   const parts = rel.split('/').filter(Boolean);
   if (parts.some((p) => p.startsWith('.') || p.includes('\\') || p.includes('\0'))) return null;
   let rootHandle, handle;
   try {
-    // Validate the opened root on every request: its stored name may have been replaced since publication.
-    rootHandle = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK);
+    // File names may change, but the root must still be the directory that was published.
+    rootHandle = await openAppRoot(dir, rootIdentity, home);
+    if (!rootHandle) return null;
     const actual = (fd) => realpath(`/proc/self/fd/${fd}`);
     const root = await actual(rootHandle.fd);
-    if (!allowedAppDir(root, await realpath(home))) return null;
     const inside = (path) => {
       const sub = relative(root, path);
       return sub !== '..' && !sub.startsWith('..' + sep) && !sub.split(sep).some((p) => p.startsWith('.'));
@@ -159,12 +182,12 @@ export function createAppRouter({ registry, domain, denyPorts = [], log = consol
     const app = name && APP_NAME.test(name) ? await registry.get(name) : null;
     if (!app) return { name };
     if (app.paused) return { name, paused: true };
-    if (app.dir) return { name, dir: app.dir };
+    if (app.dir) return { name, dir: app.dir, rootIdentity: app.rootIdentity };
     return app.port && !denyPorts.includes(app.port) ? { name, port: app.port } : { name }; // apps.json edited by hand
   }
   async function serveStaticApp(req, res, t) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('This app is a folder of files: it only answers GET.\n'); }
-    const f = await staticFile(t.dir, new URL(req.url, 'http://x').pathname, registry.home);
+    const f = await staticFile(t.dir, new URL(req.url, 'http://x').pathname, registry.home, t.rootIdentity);
     if (!f) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('Not found\n'); }
     if (req.method === 'HEAD') {
       await f.handle.close();
@@ -231,7 +254,7 @@ export function createAppRouter({ registry, domain, denyPorts = [], log = consol
 // reboot too), restarts what changed, and stops what is paused or removed. `tmux` is fox's tmux helper.
 export const APP_SESSION = 'app-';
 const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-export const appSpecHash = (a) => createHash('sha256').update(JSON.stringify([a.cmd, a.cwd, a.port])).digest('hex').slice(0, 16);
+export const appSpecHash = (a) => createHash('sha256').update(JSON.stringify([a.cmd, a.cwd, a.rootIdentity, a.port])).digest('hex').slice(0, 16);
 export function appLoop(app, logFile) {
   return [
     `cd ${quote(app.cwd)} || exit 1`,
@@ -247,7 +270,14 @@ export function appLoop(app, logFile) {
 export async function reconcileApps({ registry, tmux, logDir }) {
   const apps = await registry.list();
   const live = new Set((await tmux('list-sessions', '-F', '#{session_name}')).split('\n').filter((n) => n.startsWith(APP_SESSION)));
-  const wanted = new Map(apps.filter((a) => a.cmd && !a.paused).map((a) => [APP_SESSION + a.name, a]));
+  const wanted = new Map();
+  for (const app of apps) {
+    if (!app.cmd || app.paused) continue;
+    const root = await openAppRoot(app.cwd, app.rootIdentity, registry.home);
+    if (!root) continue;
+    await root.close();
+    wanted.set(APP_SESSION + app.name, app);
+  }
   for (const name of live) {
     const app = wanted.get(name);
     const spec = app ? (await tmux('show-options', '-t', name, '-qv', '@fox_app_spec')).trim() : null;
@@ -261,7 +291,10 @@ export async function reconcileApps({ registry, tmux, logDir }) {
     if (((await stat(log).catch(() => null))?.size ?? 0) > 1024 * 1024) await writeFile(log, '', { mode: 0o600 });
     const script = join(logDir, `${app.name}.sh`);
     await writeFile(script, appLoop(app, log) + '\n', { mode: 0o700 });
-    await tmux('new-session', '-d', '-s', session, '-c', app.cwd, `bash ${quote(script)}`);
+    const root = await openAppRoot(app.cwd, app.rootIdentity, registry.home);
+    if (!root) continue;
+    try { await tmux('new-session', '-d', '-s', session, '-c', app.cwd, `bash ${quote(script)}`); }
+    finally { await root.close(); }
     await tmux('set-option', '-t', session, '@fox_app_spec', appSpecHash(app));
     await tmux('set-option', '-t', session, 'status', 'off');
   }

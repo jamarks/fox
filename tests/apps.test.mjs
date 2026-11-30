@@ -72,7 +72,10 @@ test('an app can be a folder or a command; folders and working dirs stay inside 
   await symlink(join(home, '.ssh'), join(home, 'private'));
   await symlink(join(home, 'site'), join(home, 'linked'));
   const reg = createAppRegistry({ stateDir: join(home, 'state'), home });
-  assert.deepEqual(Object.keys(await reg.set('site', { dir: join(home, 'site') })).sort(), ['createdAt', 'dir', 'name']);
+  const published = await reg.set('site', { dir: join(home, 'site') });
+  assert.deepEqual(Object.keys(published).sort(), ['createdAt', 'dir', 'name', 'rootIdentity']);
+  const siteStat = await stat(join(home, 'site'));
+  assert.deepEqual(published.rootIdentity, { dev: String(siteStat.dev), ino: String(siteStat.ino) });
   await assert.rejects(reg.set('keys', { dir: join(home, '.ssh') }), /hidden/);
   await assert.rejects(reg.set('external', { dir: join(home, 'external') }), /inside your home/);
   await assert.rejects(reg.set('private', { dir: join(home, 'private') }), /hidden/);
@@ -200,6 +203,51 @@ test('static app roots stay inside visible home folders when names change during
   } finally { router.close(); }
 });
 
+test('registered static roots keep their identity across registry reloads', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'fox-home-'));
+  const { mkdir, writeFile, rename, symlink, unlink } = await import('node:fs/promises');
+  const site = join(home, 'site');
+  const hidden = join(home, '.private');
+  const replacement = join(home, 'replacement');
+  await mkdir(site);
+  await mkdir(hidden);
+  await mkdir(replacement);
+  await writeFile(join(site, 'index.html'), 'published');
+  await writeFile(join(hidden, 'secret.json'), 'private');
+  await writeFile(join(replacement, 'index.html'), 'replacement');
+  const stateDir = join(home, 'state');
+  const reg = createAppRegistry({ stateDir, home });
+  const entry = await reg.set('site', { dir: site });
+  const router = createAppRouter({ registry: reg, domain: 'jwass.xyz' });
+  await new Promise((r) => router.listen(0, '127.0.0.1', r));
+  const get = (path) => new Promise((resolve, reject) => http.get({
+    host: '127.0.0.1', port: router.address().port, path, headers: { host: 'site.jwass.xyz' },
+  }, (res) => { let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => resolve({ status: res.statusCode, body })); }).on('error', reject));
+  try {
+    assert.deepEqual(await get('/'), { status: 200, body: 'published' });
+    assert.equal(await staticFile(site, '/index.html', home), null, 'entries without an identity fail closed');
+    await rename(site, join(home, 'original'));
+    await symlink(hidden, site);
+    assert.deepEqual(await get('/secret.json'), { status: 404, body: 'Not found\n' });
+    const reloaded = createAppRegistry({ stateDir, home });
+    assert.deepEqual((await reloaded.get('site')).rootIdentity, entry.rootIdentity);
+    const nextRouter = createAppRouter({ registry: reloaded, domain: 'jwass.xyz' });
+    await new Promise((r) => nextRouter.listen(0, '127.0.0.1', r));
+    try {
+      const status = await new Promise((resolve, reject) => http.get({
+        host: '127.0.0.1', port: nextRouter.address().port, path: '/secret.json', headers: { host: 'site.jwass.xyz' },
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject));
+      assert.equal(status, 404);
+    } finally { nextRouter.close(); }
+    await unlink(site);
+    await rename(replacement, site);
+    assert.deepEqual(await get('/'), { status: 404, body: 'Not found\n' }, 'a different visible inode is not the registered root');
+    await rename(site, replacement);
+    await rename(join(home, 'original'), site);
+    assert.deepEqual(await get('/'), { status: 200, body: 'published' });
+  } finally { router.close(); }
+});
+
 test('a named pipe in a published folder does not hold a request open', async () => {
   const home = await mkdtemp(join(tmpdir(), 'fox-home-'));
   const { mkdir } = await import('node:fs/promises');
@@ -229,7 +277,8 @@ test('static responses keep the validated open file when its name changes', asyn
   await mkdir(site);
   await writeFile(join(site, 'page.txt'), 'published');
   await writeFile(join(home, 'private.txt'), 'private');
-  const f = await staticFile(site, '/page.txt', home);
+  const { rootIdentity } = await createAppRegistry({ stateDir: join(home, 'state'), home }).set('site', { dir: site });
+  const f = await staticFile(site, '/page.txt', home, rootIdentity);
   assert.ok(f);
   try {
     await rename(join(site, 'page.txt'), join(site, 'old.txt'));
@@ -271,4 +320,45 @@ test('reconcile keeps tmux matching the list: starts, restarts what changed, sto
   await reg.setPaused('board', true);
   await reconcileApps({ registry: reg, tmux, logDir });
   assert.equal(sessions.size, 0);
+});
+
+test('command apps do not launch when their registered working directory changes', async () => {
+  const { reconcileApps } = await import('../apps.mjs');
+  const { mkdir, rename, symlink, unlink, readFile, writeFile } = await import('node:fs/promises');
+  const home = await mkdtemp(join(tmpdir(), 'fox-home-'));
+  const cwd = join(home, 'board');
+  const hidden = join(home, '.private');
+  await mkdir(cwd);
+  await mkdir(hidden);
+  const reg = createAppRegistry({ stateDir: join(home, 'state'), home });
+  await reg.set('board', { cmd: 'node server.js', cwd, port: 3005 });
+  const calls = [];
+  const sessions = new Set(['app-board']);
+  const tmux = async (...args) => {
+    calls.push(args);
+    if (args[0] === 'list-sessions') return [...sessions].join('\n');
+    if (args[0] === 'kill-session') sessions.delete(args[2]);
+    if (args[0] === 'new-session') sessions.add(args[3]);
+    return '';
+  };
+  const logDir = join(home, 'logs');
+  await rename(cwd, join(home, 'original'));
+  await symlink(hidden, cwd);
+  await reconcileApps({ registry: createAppRegistry({ stateDir: join(home, 'state'), home }), tmux, logDir });
+  assert.ok(calls.some(([cmd]) => cmd === 'kill-session'), 'an already-running app with a changed root is stopped');
+  assert.ok(!calls.some(([cmd]) => cmd === 'new-session'));
+  await unlink(cwd);
+  await mkdir(cwd);
+  await reconcileApps({ registry: reg, tmux, logDir });
+  assert.ok(!calls.some(([cmd]) => cmd === 'new-session'), 'a new visible directory is not the registered one');
+  await rename(cwd, join(home, 'replacement'));
+  await rename(join(home, 'original'), cwd);
+  await reconcileApps({ registry: reg, tmux, logDir });
+  assert.equal(calls.filter(([cmd]) => cmd === 'new-session').length, 1);
+  const apps = JSON.parse(await readFile(reg.file, 'utf8'));
+  delete apps.board.rootIdentity;
+  await writeFile(reg.file, JSON.stringify(apps));
+  calls.length = 0;
+  await reconcileApps({ registry: reg, tmux, logDir });
+  assert.ok(!calls.some(([cmd]) => cmd === 'new-session'), 'unidentified legacy roots need republishing');
 });
