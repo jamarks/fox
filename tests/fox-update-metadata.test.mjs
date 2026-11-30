@@ -90,6 +90,16 @@ test('refuses links outside the release tree', () => fixture(async ({ build, ide
   assert.equal(await readFile(sentinel, 'utf8'), 'protected original\n');
 }));
 
+test('refuses relative symlink chains that escape through an internal link', () => fixture(async ({ dir, build, identity, release, metadata, sentinel }) => {
+  await mkdir(join(build, 'nested'));
+  await symlink('../../sentinel', join(build, 'nested', 'outside'));
+  await symlink('nested/outside', join(build, 'alias'));
+  await assert.rejects(install(build, identity, release, metadata), /link leaves the release tree/);
+  await assert.rejects(lstat(release), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(join(dir, 'releases')), []);
+  assert.equal(await readFile(sentinel, 'utf8'), 'protected original\n');
+}));
+
 test('failed metadata install leaves no release for the next update to trust', () => fixture(async ({ dir, build, identity, release, metadata }) => {
   await mkdir(join(build, 'VERSION.json'));
   await assert.rejects(install(build, identity, release, metadata), /VERSION.json/);
