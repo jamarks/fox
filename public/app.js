@@ -2483,11 +2483,17 @@ $('#settings-tools').addEventListener('click', async (e) => {
     note.textContent = action === 'off' ? 'New sessions start without it; open ones keep it until they close.' : 'New sessions have it.';
     return;
   }
-  // Detach the new tab before loading the provider's page; keep the link for blocked popups.
-  const tab = window.open('about:blank', '_blank');
-  if (tab) { tab.opener = null; tab.location = j.url; }
+  // Detach the tab before navigating; if the browser refuses either step, leave a safe link instead.
+  let tab;
+  try {
+    tab = window.open('about:blank', '_blank');
+    if (tab) { tab.opener = null; tab.location = j.url; }
+  } catch {
+    try { tab?.close(); } catch {}
+    tab = null;
+  }
   btn.textContent = 'Waiting…';
-  note.innerHTML = tab ? 'Finish the sign-in in the new tab.' : `Pop-up blocked: <a href="${esc(j.url)}" target="_blank" rel="noopener">open the sign-in page</a>.`;
+  note.innerHTML = tab ? 'Finish the sign-in in the new tab.' : `Could not open a new tab: <a href="${esc(j.url)}" target="_blank" rel="noopener">open the sign-in page</a>.`;
   for (let i = 0; i < 150; i++) {
     await new Promise((res) => setTimeout(res, 2000));
     const st = await (await fetch(`/api/tools/${id}/signin`)).json().catch(() => ({}));

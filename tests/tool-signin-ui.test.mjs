@@ -84,7 +84,14 @@ test('tool sign-in detaches a cross-origin popup and keeps the blocked-popup fal
     await evaluate('window.open = () => null; document.querySelector("[data-signin-tool]").disabled = false; document.querySelector("[data-signin-tool]").click()');
     const fallback = await waitFor(() => evaluate('document.querySelector("#settings-tools-note a")?.outerHTML'));
     assert.match(fallback, /rel="noopener"/);
-    assert.equal(await evaluate('document.querySelector("#settings-tools-note").textContent'), 'Pop-up blocked: open the sign-in page.');
+    assert.equal(await evaluate('document.querySelector("#settings-tools-note").textContent'), 'Could not open a new tab: open the sign-in page.');
+    assert.equal(await evaluate('document.querySelector("#settings-tools-note a").href'), providerUrl + '/');
+
+    await evaluate(`window.popupClosed = false;
+      window.open = () => ({ opener: null, set location(url) { throw Error('Navigation denied'); }, close() { window.popupClosed = true; } });
+      document.querySelector('[data-signin-tool]').disabled = false;
+      document.querySelector('[data-signin-tool]').click()`);
+    await waitFor(() => evaluate('window.popupClosed'));
     assert.equal(await evaluate('document.querySelector("#settings-tools-note a").href'), providerUrl + '/');
   } finally {
     ws?.close(); chrome.kill();
