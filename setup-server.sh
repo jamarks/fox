@@ -48,9 +48,10 @@ printf '\n%sfox%s %s· server setup%s\n' "$bold" "$reset" "$dim" "$reset"
 command -v apt-get >/dev/null || fail "This script knows Ubuntu and Debian (apt). On another Linux, follow docs/server.md by hand."
 [ -d /run/systemd/system ] || fail "fox runs as systemd services, and this machine has no systemd."
 
-# Only a real script file can identify a checkout; stdin has no checkout of its own.
+# Only the setup script itself can identify a checkout; stdin has no checkout of its own.
 SRC=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ] &&
+   [ "${BASH_SOURCE[0]##*/}" = setup-server.sh ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SRC="$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")"
 fi
 if [ -z "$SRC" ] || [ ! -f "$SRC/deploy/fox-update" ]; then
