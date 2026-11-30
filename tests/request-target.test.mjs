@@ -7,6 +7,7 @@ import { connect, createServer } from 'node:net';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createAppRegistry } from '../apps.mjs';
 
 const freePort = () => new Promise((resolve) => {
   const server = createServer();
@@ -38,7 +39,7 @@ for (const mode of ['passkey', 'auth disabled']) {
       await mkdir(join(home, 'site'));
       await mkdir(join(home, 'state'));
       await writeFile(join(home, 'site', 'index.html'), 'published');
-      await writeFile(join(home, 'state', 'apps.json'), JSON.stringify({ site: { dir: join(home, 'site') } }));
+      await createAppRegistry({ stateDir: join(home, 'state'), home }).set('site', { dir: join(home, 'site') });
     }
     const host = mode === 'passkey' ? 'fox.probe.test' : `localhost:${port}`;
     const status = mode === 'passkey' ? 200 : 404; // The disabled mode does not expose auth endpoints.
