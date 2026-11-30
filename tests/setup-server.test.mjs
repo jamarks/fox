@@ -16,33 +16,39 @@ async function selection({ execute = false } = {}) {
   return `set -euo pipefail\nFOX_REPO=https://github.com/example/fox.git\nFOX_REF=selected\nfail() { echo "$*" >&2; exit 1; }\n${source.slice(start, end)}\nprintf '%s\\n' "$SRC"\n${execute ? '"$DEPLOY/fox-update"' : 'cat "$DEPLOY/fox-update"'}\n`;
 }
 
-test('piped server setup fetches deploy files instead of using the caller directory', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'fox-setup-'));
-  try {
-    const caller = join(dir, 'caller');
-    const archiveRoot = join(dir, 'archive');
-    const archive = join(dir, 'selected.tar.gz');
-    const bin = join(dir, 'bin');
-    const marker = join(dir, 'local-updater-ran');
-    await mkdir(join(caller, 'deploy'), { recursive: true });
-    await mkdir(join(archiveRoot, 'fox-selected', 'deploy'), { recursive: true });
-    await mkdir(bin);
-    await writeFile(join(caller, 'deploy', 'fox-update'), '#!/bin/sh\nprintf ran > "$FOX_TEST_MARKER"\necho caller updater\n', { mode: 0o755 });
-    await writeFile(join(archiveRoot, 'fox-selected', 'deploy', 'fox-update'), '#!/bin/sh\necho selected updater\n', { mode: 0o755 });
-    execFileSync('tar', ['-czf', archive, '-C', archiveRoot, 'fox-selected']);
-    await writeFile(join(bin, 'curl'), '#!/bin/sh\n[ "$1" = -fsSL ] && [ "$2" = https://github.com/example/fox/archive/selected.tar.gz ] || exit 1\ncat "$FOX_TEST_ARCHIVE"\n', { mode: 0o755 });
-    const stdout = execFileSync('bash', ['-s'], {
-      cwd: caller,
-      input: await selection({ execute: true }),
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FOX_TEST_ARCHIVE: archive, FOX_TEST_MARKER: marker },
-      encoding: 'utf8',
-    });
-    const [source, updater] = stdout.trim().split('\n');
-    assert.notEqual(source, caller);
-    assert.equal(updater, 'selected updater');
-    await assert.rejects(readFile(marker), { code: 'ENOENT' });
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
+for (const redirected of [false, true]) {
+  test(redirected ? 'server setup read from a regular file through /dev/stdin ignores adjacent deploy files'
+    : 'piped server setup fetches deploy files instead of using the caller directory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fox-setup-'));
+    try {
+      const caller = join(dir, 'caller');
+      const archiveRoot = join(dir, 'archive');
+      const archive = join(dir, 'selected.tar.gz');
+      const bin = join(dir, 'bin');
+      const marker = join(dir, 'local-updater-ran');
+      await mkdir(join(caller, 'deploy'), { recursive: true });
+      await mkdir(join(archiveRoot, 'fox-selected', 'deploy'), { recursive: true });
+      await mkdir(bin);
+      await writeFile(join(caller, 'deploy', 'fox-update'), '#!/bin/sh\nprintf ran > "$FOX_TEST_MARKER"\necho caller updater\n', { mode: 0o755 });
+      await writeFile(join(archiveRoot, 'fox-selected', 'deploy', 'fox-update'), '#!/bin/sh\necho selected updater\n', { mode: 0o755 });
+      execFileSync('tar', ['-czf', archive, '-C', archiveRoot, 'fox-selected']);
+      await writeFile(join(bin, 'curl'), '#!/bin/sh\n[ "$1" = -fsSL ] && [ "$2" = https://github.com/example/fox/archive/selected.tar.gz ] || exit 1\ncat "$FOX_TEST_ARCHIVE"\n', { mode: 0o755 });
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FOX_TEST_ARCHIVE: archive, FOX_TEST_MARKER: marker };
+      const script = await selection({ execute: true });
+      if (redirected) {
+        env.FOX_TEST_INPUT = join(caller, 'input');
+        await writeFile(env.FOX_TEST_INPUT, script);
+      }
+      const stdout = execFileSync('bash', redirected ? ['-c', 'exec bash /dev/stdin < "$FOX_TEST_INPUT"'] : ['-s'], {
+        cwd: caller, env, encoding: 'utf8', ...(!redirected && { input: script }),
+      });
+      const [source, updater] = stdout.trim().split('\n');
+      assert.notEqual(source, caller);
+      assert.equal(updater, 'selected updater');
+      await assert.rejects(readFile(marker), { code: 'ENOENT' });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
 
 test('server setup executed from a checkout without deploy files fetches the selected ref', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fox-setup-missing-'));
