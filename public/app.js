@@ -2483,8 +2483,9 @@ $('#settings-tools').addEventListener('click', async (e) => {
     note.textContent = action === 'off' ? 'New sessions start without it; open ones keep it until they close.' : 'New sessions have it.';
     return;
   }
-  // fx waits for the provider's page to call back: open it in a tab, or offer a link if popups are blocked.
-  const tab = window.open(j.url, '_blank');
+  // Detach the new tab before loading the provider's page; keep the link for blocked popups.
+  const tab = window.open('about:blank', '_blank');
+  if (tab) { tab.opener = null; tab.location = j.url; }
   btn.textContent = 'Waiting…';
   note.innerHTML = tab ? 'Finish the sign-in in the new tab.' : `Pop-up blocked: <a href="${esc(j.url)}" target="_blank" rel="noopener">open the sign-in page</a>.`;
   for (let i = 0; i < 150; i++) {
