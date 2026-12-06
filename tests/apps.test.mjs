@@ -72,7 +72,10 @@ test('an app can be a folder or a command; folders and working dirs stay inside 
   await symlink(join(home, '.ssh'), join(home, 'private'));
   await symlink(join(home, 'site'), join(home, 'linked'));
   const reg = createAppRegistry({ stateDir: join(home, 'state'), home });
-  assert.deepEqual(Object.keys(await reg.set('site', { dir: join(home, 'site') })).sort(), ['createdAt', 'dir', 'name']);
+  const published = await reg.set('site', { dir: join(home, 'site') });
+  assert.deepEqual(Object.keys(published).sort(), ['createdAt', 'dir', 'name', 'rootIdentity']);
+  const siteStat = await stat(join(home, 'site'));
+  assert.deepEqual(published.rootIdentity, { dev: String(siteStat.dev), ino: String(siteStat.ino) });
   await assert.rejects(reg.set('keys', { dir: join(home, '.ssh') }), /hidden/);
   await assert.rejects(reg.set('external', { dir: join(home, 'external') }), /inside your home/);
   await assert.rejects(reg.set('private', { dir: join(home, 'private') }), /hidden/);
@@ -200,6 +203,51 @@ test('static app roots stay inside visible home folders when names change during
   } finally { router.close(); }
 });
 
+test('registered static roots keep their identity across registry reloads', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'fox-home-'));
+  const { mkdir, writeFile, rename, symlink, unlink } = await import('node:fs/promises');
+  const site = join(home, 'site');
+  const hidden = join(home, '.private');
+  const replacement = join(home, 'replacement');
+  await mkdir(site);
+  await mkdir(hidden);
+  await mkdir(replacement);
+  await writeFile(join(site, 'index.html'), 'published');
+  await writeFile(join(hidden, 'secret.json'), 'private');
+  await writeFile(join(replacement, 'index.html'), 'replacement');
+  const stateDir = join(home, 'state');
+  const reg = createAppRegistry({ stateDir, home });
+  const entry = await reg.set('site', { dir: site });
+  const router = createAppRouter({ registry: reg, domain: 'jwass.xyz' });
+  await new Promise((r) => router.listen(0, '127.0.0.1', r));
+  const get = (path) => new Promise((resolve, reject) => http.get({
+    host: '127.0.0.1', port: router.address().port, path, headers: { host: 'site.jwass.xyz' },
+  }, (res) => { let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => resolve({ status: res.statusCode, body })); }).on('error', reject));
+  try {
+    assert.deepEqual(await get('/'), { status: 200, body: 'published' });
+    assert.equal(await staticFile(site, '/index.html', home), null, 'entries without an identity fail closed');
+    await rename(site, join(home, 'original'));
+    await symlink(hidden, site);
+    assert.deepEqual(await get('/secret.json'), { status: 404, body: 'Not found\n' });
+    const reloaded = createAppRegistry({ stateDir, home });
+    assert.deepEqual((await reloaded.get('site')).rootIdentity, entry.rootIdentity);
+    const nextRouter = createAppRouter({ registry: reloaded, domain: 'jwass.xyz' });
+    await new Promise((r) => nextRouter.listen(0, '127.0.0.1', r));
+    try {
+      const status = await new Promise((resolve, reject) => http.get({
+        host: '127.0.0.1', port: nextRouter.address().port, path: '/secret.json', headers: { host: 'site.jwass.xyz' },
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject));
+      assert.equal(status, 404);
+    } finally { nextRouter.close(); }
+    await unlink(site);
+    await rename(replacement, site);
+    assert.deepEqual(await get('/'), { status: 404, body: 'Not found\n' }, 'a different visible inode is not the registered root');
+    await rename(site, replacement);
+    await rename(join(home, 'original'), site);
+    assert.deepEqual(await get('/'), { status: 200, body: 'published' });
+  } finally { router.close(); }
+});
+
 test('a named pipe in a published folder does not hold a request open', async () => {
   const home = await mkdtemp(join(tmpdir(), 'fox-home-'));
   const { mkdir } = await import('node:fs/promises');
@@ -229,7 +277,8 @@ test('static responses keep the validated open file when its name changes', asyn
   await mkdir(site);
   await writeFile(join(site, 'page.txt'), 'published');
   await writeFile(join(home, 'private.txt'), 'private');
-  const f = await staticFile(site, '/page.txt', home);
+  const { rootIdentity } = await createAppRegistry({ stateDir: join(home, 'state'), home }).set('site', { dir: site });
+  const f = await staticFile(site, '/page.txt', home, rootIdentity);
   assert.ok(f);
   try {
     await rename(join(site, 'page.txt'), join(site, 'old.txt'));

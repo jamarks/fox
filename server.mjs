@@ -23,7 +23,7 @@ import { createSkills } from './skills.mjs';
 import { createViewTokens, rewriteRootLinks, VIEW_TYPES } from './view.mjs';
 import { createWorkspaces, createRepoCatalog } from './workspaces.mjs';
 import { createLiveChecks } from './live-checks.mjs';
-import { createAppRegistry, createAppRouter, reconcileApps, appKind, appUrl, APP_SESSION } from './apps.mjs';
+import { createAppRegistry, createAppRouter, reconcileApps, appKind, appUrl, APP_SESSION, openAppRoot } from './apps.mjs';
 import { createFxSettings } from './fxsettings.mjs';
 import { listSkills } from './skill-shelf.mjs';
 import { fastForward, SAFE_GIT } from './gitsync.mjs';
@@ -180,7 +180,9 @@ async function appsOverview() {
       const kind = appKind(a);
       const log = kind === 'cmd' ? await readFile(join(APP_LOGS, `${a.name}.log`), 'utf8').catch(() => '') : '';
       const restarts = (log.match(/^\[fox\] exited/gm) ?? []).length;
-      const up = a.paused ? false : kind === 'dir' ? Boolean((await stat(a.dir).catch(() => null))?.isDirectory()) : await portAnswers(a.port);
+      const root = !a.paused && kind === 'dir' ? await openAppRoot(a.dir, a.rootIdentity, appRegistry.home) : null;
+      const up = a.paused ? false : kind === 'dir' ? Boolean(root) : await portAnswers(a.port);
+      await root?.close();
       return { name: a.name, url: appUrl(APPS.url, a.name), kind, port: a.port ?? null, dir: a.dir ?? null, cmd: a.cmd ?? null, cwd: a.cwd ?? null,
         paused: Boolean(a.paused), status: a.paused ? 'paused' : up ? 'up' : 'down', restarts, createdAt: a.createdAt ?? null };
     })),

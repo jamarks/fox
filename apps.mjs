@@ -48,11 +48,14 @@ export function createAppRegistry({ stateDir, denyPorts = [], home = homedir() }
         return port;
       };
       let entry;
-      if (spec.dir !== undefined) entry = { dir: await checkDir(spec.dir, home) };
-      else if (spec.cmd !== undefined) {
+      if (spec.dir !== undefined) {
+        const { path, rootIdentity } = await checkDir(spec.dir, home);
+        entry = { dir: path, rootIdentity };
+      } else if (spec.cmd !== undefined) {
         const cmd = String(spec.cmd).trim();
         if (!cmd || cmd.length > 2000 || /[\r\n\0]/.test(cmd)) throw fail('Give the command on one line.');
-        entry = { cmd, cwd: await checkDir(spec.cwd ?? home, home), port: checkPort(spec.port) };
+        const { path } = await checkDir(spec.cwd ?? home, home);
+        entry = { cmd, cwd: path, port: checkPort(spec.port) };
       } else entry = { port: checkPort(spec.port) };
       const apps = await read();
       apps[name] = { ...entry, createdAt: apps[name]?.createdAt ?? Date.now() };
@@ -86,10 +89,30 @@ async function checkDir(value, home) {
   if (!allowedAppDir(dir, resolve(home))) throw fail('The folder must be inside your home, and not a hidden one.');
   const st = await stat(dir).catch(() => null);
   if (!st?.isDirectory()) throw fail(`${value} is not a folder.`);
-  // Compare resolved paths so a linked directory cannot bypass the home/hidden check or be retargeted later.
+  // Store the identity of the opened directory, not just its name; old entries without it must be republished.
   const actual = await realpath(dir);
   if (!allowedAppDir(actual, root)) throw fail('The folder must be inside your home, and not a hidden one.');
-  return actual;
+  const handle = await open(actual, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const opened = await realpath(`/proc/self/fd/${handle.fd}`);
+    if (!allowedAppDir(opened, root)) throw fail('The folder must be inside your home, and not a hidden one.');
+    const st = await handle.stat({ bigint: true });
+    return { path: actual, rootIdentity: { dev: String(st.dev), ino: String(st.ino) } };
+  } finally { await handle.close(); }
+}
+export async function openAppRoot(path, identity, home) {
+  if (!identity || typeof identity.dev !== 'string' || typeof identity.ino !== 'string') return null;
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = await handle.stat({ bigint: true });
+    if (String(st.dev) !== identity.dev || String(st.ino) !== identity.ino ||
+        !allowedAppDir(await realpath(`/proc/self/fd/${handle.fd}`), await realpath(home))) return null;
+    const pinned = handle;
+    handle = null;
+    return pinned;
+  } catch { return null; }
+  finally { await handle?.close(); }
 }
 export const appKind = (a) => (a.dir ? 'dir' : a.cmd ? 'cmd' : 'port');
 
@@ -102,18 +125,18 @@ export const STATIC_TYPES = {
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.pdf': 'application/pdf', '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json',
 };
-export async function staticFile(dir, urlPath, home = homedir()) {
+export async function staticFile(dir, urlPath, home = homedir(), rootIdentity) {
   let rel;
   try { rel = decodeURIComponent(String(urlPath).split('?')[0]); } catch { return null; }
   const parts = rel.split('/').filter(Boolean);
   if (parts.some((p) => p.startsWith('.') || p.includes('\\') || p.includes('\0'))) return null;
   let rootHandle, handle;
   try {
-    // Validate the opened root on every request: its stored name may have been replaced since publication.
-    rootHandle = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK);
+    // File names may change, but the root must still be the directory that was published.
+    rootHandle = await openAppRoot(dir, rootIdentity, home);
+    if (!rootHandle) return null;
     const actual = (fd) => realpath(`/proc/self/fd/${fd}`);
     const root = await actual(rootHandle.fd);
-    if (!allowedAppDir(root, await realpath(home))) return null;
     const inside = (path) => {
       const sub = relative(root, path);
       return sub !== '..' && !sub.startsWith('..' + sep) && !sub.split(sep).some((p) => p.startsWith('.'));
@@ -159,12 +182,12 @@ export function createAppRouter({ registry, domain, denyPorts = [], log = consol
     const app = name && APP_NAME.test(name) ? await registry.get(name) : null;
     if (!app) return { name };
     if (app.paused) return { name, paused: true };
-    if (app.dir) return { name, dir: app.dir };
+    if (app.dir) return { name, dir: app.dir, rootIdentity: app.rootIdentity };
     return app.port && !denyPorts.includes(app.port) ? { name, port: app.port } : { name }; // apps.json edited by hand
   }
   async function serveStaticApp(req, res, t) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('This app is a folder of files: it only answers GET.\n'); }
-    const f = await staticFile(t.dir, new URL(req.url, 'http://x').pathname, registry.home);
+    const f = await staticFile(t.dir, new URL(req.url, 'http://x').pathname, registry.home, t.rootIdentity);
     if (!f) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('Not found\n'); }
     if (req.method === 'HEAD') {
       await f.handle.close();
