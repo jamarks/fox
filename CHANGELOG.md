@@ -2,6 +2,13 @@
 
 What changed in fox, newest first: one line per merged pull request. Written by a job from the pull requests; edit the PR title to change a line.
 
+## 2026-11-30
+
+- Do not source server setup files from the caller's directory ([#90](https://github.com/jamarks/fox/pull/90))
+- Disable every matching MCP server, not just the first ([#88](https://github.com/jamarks/fox/pull/88))
+- Keep unpaired traffic from blocking paired devices ([#87](https://github.com/jamarks/fox/pull/87))
+- Keep static app roots out of hidden folders after publication ([#86](https://github.com/jamarks/fox/pull/86))
+
 ## 2026-11-05
 
 - Apply a byte limit to binary changes proposed by agents ([#85](https://github.com/jamarks/fox/pull/85))
