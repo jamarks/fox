@@ -20,12 +20,12 @@ fx is the coding agent from Vercel Labs. fox runs it on a VPS or a computer at h
 ## What's new
 
 <!-- changelog:start -->
+- **2026-11-30** Do not source server setup files from the caller's directory ([#90](https://github.com/jamarks/fox/pull/90))
+- **2026-11-30** Disable every matching MCP server, not just the first ([#88](https://github.com/jamarks/fox/pull/88))
+- **2026-11-30** Keep unpaired traffic from blocking paired devices ([#87](https://github.com/jamarks/fox/pull/87))
+- **2026-11-30** Keep static app roots out of hidden folders after publication ([#86](https://github.com/jamarks/fox/pull/86))
 - **2026-11-05** Apply a byte limit to binary changes proposed by agents ([#85](https://github.com/jamarks/fox/pull/85))
 - **2026-11-05** Force untracked-file checks before deleting a workspace ([#82](https://github.com/jamarks/fox/pull/82))
-- **2026-11-05** Reject malformed request targets without terminating fox ([#80](https://github.com/jamarks/fox/pull/80))
-- **2026-11-03** Expose new fx settings as opt-in controls ([#79](https://github.com/jamarks/fox/pull/79))
-- **2026-11-02** Expose new fx settings as opt-in controls ([#76](https://github.com/jamarks/fox/pull/76))
-- **2026-10-31** Add clear all icon to replies inbox ([#75](https://github.com/jamarks/fox/pull/75))
 
 All of it: [CHANGELOG.md](CHANGELOG.md).
 <!-- changelog:end -->
